@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,6 +27,7 @@ import (
 	"firewall-mon/internal/report"
 	"firewall-mon/internal/secrets"
 	"firewall-mon/internal/snmp"
+	"firewall-mon/internal/threatfeed"
 )
 
 // deviceSNMP is the subset of *snmp.SNMPClient that pollDevice uses. Declaring
@@ -53,6 +57,15 @@ type Poller struct {
 	ifaceStatsMu   sync.RWMutex
 	stopChan       chan struct{}
 
+	// loopBeat is the unix-seconds timestamp of the Start() loop's last sign of
+	// life (M30 of the 2026-07-01 audit). Stamped when the loop starts, before
+	// each select wait, and when leader-locked work is picked up. /readyz
+	// compares it against ~3x the poll interval so a halted loop (panicked and
+	// awaiting supervisor restart, or wedged inside one tick's work) flips the
+	// daemon to not-ready instead of staying green while polling, alerting,
+	// rollups, and cleanup are dead.
+	loopBeat atomic.Int64
+
 	// Injectable seam so pollDevice can be tested without a live SNMP
 	// connection. Wired to snmp.NewSNMPClient in NewPoller; overridden in tests.
 	newSNMP snmpDialer
@@ -67,6 +80,9 @@ func NewPoller(cfg *config.Config, db *database.Database, am *alerts.AlertManage
 		prevIfaceStats: make(map[string]*models.InterfaceStats),
 		stopChan:       make(chan struct{}),
 	}
+	// M30: pre-stamp the loop heartbeat so /readyz is ready during startup,
+	// before Start()'s first tick.
+	p.markLoopAlive()
 	// Wire the SNMP dialer to the live client; tests override p.newSNMP.
 	p.newSNMP = func(cfg *config.Config) (deviceSNMP, error) {
 		cl, err := snmp.NewSNMPClient(cfg)
@@ -155,6 +171,7 @@ func (p *Poller) Start() error {
 	}
 
 	log.Printf("Starting SNMP poller with interval: %v", p.cfg.SNMP.PollInterval)
+	p.markLoopAlive()
 
 	// Clean up stale auto-detected connections from generic interface names
 	if p.db != nil {
@@ -183,7 +200,22 @@ func (p *Poller) Start() error {
 	detectTicker := time.NewTicker(5 * time.Minute)
 	defer detectTicker.Stop()
 
+	// Threat-intel feed sync (opt-in). When disabled the channels stay nil and
+	// never fire in the select. When enabled, do an initial sync ~1 min after
+	// startup, then on the configured interval.
+	var feedTickC, feedInitC <-chan time.Time
+	if p.cfg.ThreatFeed.Enabled {
+		ft := time.NewTicker(p.cfg.ThreatFeed.Interval)
+		defer ft.Stop()
+		feedTickC = ft.C
+		init := time.NewTimer(1 * time.Minute)
+		defer init.Stop()
+		feedInitC = init.C
+		log.Printf("threat-feeds: enabled (interval %s, ttl %dd)", p.cfg.ThreatFeed.Interval, p.cfg.ThreatFeed.TTLDays)
+	}
+
 	for {
+		p.markLoopAlive() // M30: previous case completed / loop is waiting for work
 		select {
 		case <-ticker.C:
 			// AUDIT-007: per-tick advisory lock so two poller processes
@@ -199,6 +231,10 @@ func (p *Poller) Start() error {
 			})
 		case <-detectTicker.C:
 			p.runUnderLeaderLock("flow-detect", p.runFlowDetectionCycle)
+		case <-feedInitC:
+			p.runUnderLeaderLock("threat-feeds", p.runThreatFeedSync)
+		case <-feedTickC:
+			p.runUnderLeaderLock("threat-feeds", p.runThreatFeedSync)
 		case <-cleanupTicker.C:
 			p.runUnderLeaderLock("cleanup", func() {
 				if p.db != nil {
@@ -245,12 +281,82 @@ func (p *Poller) runUnderLeaderLock(taskName string, fn func()) {
 		fn()
 		return
 	}
-	if !p.db.TryAcquirePollerWorkLock() {
+	release, acquired := p.db.TryAcquirePollerWorkLock()
+	if !acquired {
 		log.Printf("Skipping %s: another poller holds the work lock", taskName)
 		return
 	}
-	defer p.db.ReleasePollerWorkLock()
+	defer release()
+	p.markLoopAlive() // M30: work picked up — a hang inside fn goes stale from here
 	fn()
+}
+
+// detectConfigFromCfg maps the operator's DETECT_* config onto the detection
+// engine's threshold struct. Zero values pass through and the engine substitutes
+// its built-in defaults, so an operator only overrides the knobs they set.
+func detectConfigFromCfg(cfg *config.Config) detect.Config {
+	if cfg == nil {
+		return detect.Config{}
+	}
+	return detect.Config{
+		PortScanPorts:      cfg.Detect.PortScanPorts,
+		SuperSpreaderHosts: cfg.Detect.SuperSpreaderHosts,
+		DataExfilBytes:     cfg.Detect.DataExfilBytes,
+		BeaconMinSamples:   cfg.Detect.BeaconMinSamples,
+		BeaconMaxAvgBytes:  cfg.Detect.BeaconMaxAvgBytes,
+		BeaconMaxCV:        cfg.Detect.BeaconMaxCV,
+		CapacityThreshold:  cfg.Detect.CapacityThreshold,
+	}
+}
+
+// detectConfig returns the effective detector thresholds for this cycle: the
+// DETECT_* env baseline (detectConfigFromCfg) with any admin-UI overrides from
+// system_settings layered on top. Read fresh each cycle so a Settings-page edit
+// takes effect within one detection interval (~5 min) — no poller restart.
+func (p *Poller) detectConfig() detect.Config {
+	base := detectConfigFromCfg(p.cfg)
+	if p.db == nil {
+		return base
+	}
+	settings, err := p.db.GetAllSettings()
+	if err != nil {
+		log.Printf("flow-detect: load threshold settings: %v", err)
+		return base
+	}
+	m := make(map[string]string, len(settings))
+	for _, s := range settings {
+		m[s.Key] = s.Value
+	}
+	return applyDetectSettings(base, m)
+}
+
+// applyDetectSettings overlays the detector-threshold system_settings (string
+// key/value) onto a base config. A missing/blank/invalid/non-positive value
+// leaves the base field untouched, so an unset setting falls back to env →
+// built-in default. Pure (no DB) so it's unit-testable.
+func applyDetectSettings(base detect.Config, m map[string]string) detect.Config {
+	if v, err := strconv.Atoi(strings.TrimSpace(m["detect_port_scan_ports"])); err == nil && v > 0 {
+		base.PortScanPorts = v
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(m["detect_super_spreader_hosts"])); err == nil && v > 0 {
+		base.SuperSpreaderHosts = v
+	}
+	if v, err := strconv.ParseInt(strings.TrimSpace(m["detect_data_exfil_bytes"]), 10, 64); err == nil && v > 0 {
+		base.DataExfilBytes = v
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(m["detect_beacon_min_samples"])); err == nil && v > 0 {
+		base.BeaconMinSamples = v
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(m["detect_beacon_max_avg_bytes"])); err == nil && v > 0 {
+		base.BeaconMaxAvgBytes = v
+	}
+	if v, err := strconv.ParseFloat(strings.TrimSpace(m["detect_beacon_max_cv"]), 64); err == nil && v > 0 {
+		base.BeaconMaxCV = v
+	}
+	if v, err := strconv.ParseFloat(strings.TrimSpace(m["detect_capacity_threshold"]), 64); err == nil && v > 0 {
+		base.CapacityThreshold = v
+	}
+	return base
 }
 
 // runFlowDetectionCycle runs the sFlow detection engine (internal/detect) over a
@@ -264,7 +370,12 @@ func (p *Poller) runFlowDetectionCycle() {
 	}
 	end := time.Now()
 	start := end.Add(-15 * time.Minute)
-	detections := detect.RunAll(detect.Window{Start: start, End: end, DB: p.db.Gorm()}, end)
+	detections := detect.RunAll(detect.Window{
+		Start:  start,
+		End:    end,
+		DB:     p.db.Gorm(),
+		Config: p.detectConfig(),
+	}, end)
 	if len(detections) == 0 {
 		return
 	}
@@ -282,6 +393,61 @@ func (p *Poller) runFlowDetectionCycle() {
 		fired++
 	}
 	log.Printf("flow-detect: %d detection(s) persisted", fired)
+}
+
+// runThreatFeedSync fetches the configured free open-source bad-IP lists and
+// upserts them into threat_intel with a TTL, then prunes expired indicators.
+// Opt-in (THREAT_FEEDS_ENABLED) and leader-locked. The API process picks up the
+// new indicators on its next matcher refresh (~15 min). Each feed failure is
+// logged and skipped so one dead source doesn't abort the sync.
+func (p *Poller) runThreatFeedSync() {
+	if p.db == nil || !p.cfg.ThreatFeed.Enabled {
+		return
+	}
+	var feeds []threatfeed.Feed
+	if !p.cfg.ThreatFeed.DisableBundle {
+		feeds = append(feeds, threatfeed.DefaultFeeds()...)
+	}
+	feeds = append(feeds, threatfeed.ParseExtraFeeds(p.cfg.ThreatFeed.ExtraURLs)...)
+	if len(feeds) == 0 {
+		return
+	}
+	ttl := p.cfg.ThreatFeed.TTLDays
+	if ttl <= 0 {
+		ttl = 14
+	}
+	expires := time.Now().Add(time.Duration(ttl) * 24 * time.Hour)
+	client := &http.Client{Timeout: 60 * time.Second}
+	total := 0
+	for _, feed := range feeds {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		entries, err := threatfeed.Fetch(ctx, client, feed)
+		cancel()
+		if err != nil {
+			log.Printf("threat-feeds: fetch %s: %v", feed.Name, err)
+			continue
+		}
+		batch := make([]models.ThreatIntel, 0, len(entries))
+		for _, e := range entries {
+			ex := expires
+			batch = append(batch, models.ThreatIntel{
+				CIDR: e.CIDR, Category: e.Category, Source: e.Source,
+				Severity: e.Severity, ExpiresAt: &ex,
+			})
+		}
+		if err := p.db.UpsertThreatIntelBatch(batch); err != nil {
+			log.Printf("threat-feeds: upsert %s: %v", feed.Name, err)
+			continue
+		}
+		total += len(batch)
+		log.Printf("threat-feeds: %s → %d indicators", feed.Name, len(batch))
+	}
+	if pruned, err := p.db.PruneExpiredThreatIntel(); err != nil {
+		log.Printf("threat-feeds: prune expired: %v", err)
+	} else if pruned > 0 {
+		log.Printf("threat-feeds: pruned %d expired indicators", pruned)
+	}
+	log.Printf("threat-feeds: sync complete, %d indicators upserted (expire in %dd)", total, ttl)
 }
 
 func (p *Poller) pollAllDevices() {
@@ -372,6 +538,23 @@ func (p *Poller) pollAllDevices() {
 					fmt.Sprintf("Device %s (%s) is offline (no data from its probe for >%v)", dev.Name, dev.IPAddress, staleAfter))
 			}
 		}
+	}
+
+	// Same staleness sweep for the PROBES themselves. A probe's status was
+	// stored and never re-derived, so a probe whose collector stopped
+	// heartbeating (crash, restart into a bad state, network cut) stayed
+	// "online" in the UI indefinitely — even while its devices correctly flipped
+	// offline above. Flip it to offline on the same threshold so the fleet view
+	// is truthful. (Its devices already drive the DEVICE_OFFLINE alerts.)
+	staleProbes, perr := p.db.MarkStaleProbesOffline(threshold)
+	if perr != nil {
+		log.Printf("Stale probe check error: %v", perr)
+	} else if len(staleProbes) > 0 {
+		names := make([]string, len(staleProbes))
+		for i := range staleProbes {
+			names[i] = staleProbes[i].Name
+		}
+		log.Printf("Marked %d probe(s) offline (no heartbeat for >%v): %s", len(staleProbes), staleAfter, strings.Join(names, ", "))
 	}
 
 	// Recovery: any probe device that is reporting fresh data clears its
@@ -1750,6 +1933,18 @@ func (p *Poller) Stop() error {
 	return nil
 }
 
+// markLoopAlive stamps the Start()-loop heartbeat (M30 of the 2026-07-01 audit).
+func (p *Poller) markLoopAlive() {
+	p.loopBeat.Store(time.Now().Unix())
+}
+
+// LoopAliveWithin reports whether the Start() loop showed a sign of life within
+// maxAge. Used by the /readyz probe so a halted loop (swallowed panic awaiting
+// restart, or a wedge inside one tick's work) flips the daemon to not-ready.
+func (p *Poller) LoopAliveWithin(maxAge time.Duration) bool {
+	return time.Since(time.Unix(p.loopBeat.Load(), 0)) <= maxAge
+}
+
 func main() {
 	cfg := config.Load()
 	if err := cfg.Validate(); err != nil {
@@ -1811,9 +2006,34 @@ func main() {
 	if sqlDB, dberr := db.Gorm().DB(); dberr == nil {
 		metrics.RegisterDBPool(sqlDB, "fwmon_poller")
 	}
+	notif := notifier.NewNotifier(cfg)
+	alertManager := alerts.NewAlertManager(cfg, notif, db)
+
+	poller := NewPoller(cfg, db, alertManager, notif)
+
+	// M30 of the 2026-07-01 audit: /readyz must reflect whether the poller is
+	// actually DOING its job, not just whether the DB answers a ping — a
+	// panicked-and-halted loop previously kept green health checks forever.
+	// Staleness threshold: 3x the (clamped) poll interval, floored at 10
+	// minutes so legitimately long single-tick work (backlog rollups, big
+	// cleanup batches) doesn't flap readiness.
+	loopMaxAge := 3 * cfg.SNMP.PollInterval
+	if minIv := 3 * 30 * time.Second; loopMaxAge < minIv {
+		loopMaxAge = minIv // Start() clamps the interval to >=30s
+	}
+	if loopMaxAge < 10*time.Minute {
+		loopMaxAge = 10 * time.Minute
+	}
 	obsSrv := metrics.StartObservabilityServer(pollerMetricsAddr, "poller", func() bool {
+		// L15: bound the DB probe — an unbounded Ping() blocks forever when
+		// the pool is wedged, hanging /readyz instead of answering 503.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
 		sqlDB, derr := db.Gorm().DB()
-		return derr == nil && sqlDB.Ping() == nil
+		if derr != nil || sqlDB.PingContext(ctx) != nil {
+			return false
+		}
+		return poller.LoopAliveWithin(loopMaxAge)
 	})
 	defer func() {
 		if obsSrv != nil {
@@ -1823,19 +2043,36 @@ func main() {
 		}
 	}()
 
-	notif := notifier.NewNotifier(cfg)
-	alertManager := alerts.NewAlertManager(cfg, notif, db)
-
-	poller := NewPoller(cfg, db, alertManager, notif)
-
 	reportScheduler := report.NewReportScheduler(cfg, db, notif)
 	go reportScheduler.Start()
 
-	logging.SafeGo("poller", func() { // REL-01: contain a polling-loop panic, don't crash the daemon
-		if err := poller.Start(); err != nil {
-			log.Printf("Poller error: %v", err)
+	// M30 of the 2026-07-01 audit: REL-01's SafeGo contained a poller-loop
+	// panic but never restarted the loop — the process stayed up as a zombie
+	// (no polling, alerting, rollups, or cleanup) behind green health checks.
+	// Supervise instead: recover per attempt, restart with capped backoff, and
+	// exit only on a clean return (Stop()). The /readyz loop-heartbeat check
+	// above covers the gap between crash and restart.
+	go func() {
+		backoff := time.Second
+		for {
+			clean := false
+			func() {
+				defer logging.Recover("poller")
+				if err := poller.Start(); err != nil {
+					log.Printf("Poller error: %v", err)
+				}
+				clean = true
+			}()
+			if clean {
+				return // Stop() requested (or a non-panic return) — no restart
+			}
+			log.Printf("Poller loop crashed (panic recovered); restarting in %s", backoff)
+			time.Sleep(backoff)
+			if backoff < time.Minute {
+				backoff *= 2
+			}
 		}
-	})
+	}()
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)

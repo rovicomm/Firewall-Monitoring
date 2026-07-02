@@ -36,7 +36,7 @@ import (
 // on every page load — that lets operators instantly verify whether
 // their redeploy actually shipped (a browser refresh alone won't update
 // embedded JS/HTML, since they're compiled into this binary).
-const ServerVersion = "0.10.512"
+const ServerVersion = "0.10.542"
 
 // runMigrateCmd implements `fwmon-api migrate` (AUDIT-044): connect, apply any
 // pending migrations, print status, exit non-zero on failure.
@@ -328,6 +328,12 @@ func main() {
 		}
 	})
 
+	// Real-time NOC dashboard broadcaster: one goroutine recomputes the snapshot
+	// on a ticker and fans it out to all connected SSE clients (handler.nocHub).
+	logging.SafeGo("noc-broadcaster", func() {
+		handler.RunNOCHub(bgCtx)
+	})
+
 	// Create alert manager for data ingestion handlers (syslog alerts, etc.)
 	notif := notifier.NewNotifier(cfg)
 	alertMgr := alerts.NewAlertManager(cfg, notif, db)
@@ -579,6 +585,7 @@ func setupRoutes(router *gin.Engine, cfg *config.Config, handler *handlers.Handl
 		api.POST("/probes/:id/syslog", middleware.ProbeRateLimiter(), handler.ReceiveSyslogMessages)
 		api.POST("/probes/:id/traps", middleware.ProbeRateLimiter(), handler.ReceiveTrapEvents)
 		api.POST("/probes/:id/flows", middleware.ProbeRateLimiter(), handler.ReceiveFlowSamples)
+		api.POST("/probes/:id/flow-counters", middleware.ProbeRateLimiter(), handler.ReceiveFlowCounterSamples)
 		api.POST("/probes/:id/pings", middleware.ProbeRateLimiter(), handler.ReceivePingResults)
 		api.POST("/probes/:id/system-status", middleware.ProbeRateLimiter(), handler.ReceiveSystemStatuses)
 		api.POST("/probes/:id/interface-stats", middleware.ProbeRateLimiter(), handler.ReceiveInterfaceStats)
@@ -648,6 +655,10 @@ func setupRoutes(router *gin.Engine, cfg *config.Config, handler *handlers.Handl
 		})
 
 		admin.GET("/flows", func(c *gin.Context) {
+			middleware.RenderHTML(c, http.StatusOK, "admin.html", nil)
+		})
+
+		admin.GET("/noc", func(c *gin.Context) {
 			middleware.RenderHTML(c, http.StatusOK, "admin.html", nil)
 		})
 
@@ -723,6 +734,7 @@ func setupRoutes(router *gin.Engine, cfg *config.Config, handler *handlers.Handl
 		admin.GET("/api/devices/:id/detail", handler.GetDeviceDetail)
 		admin.GET("/api/devices/:id/interfaces/:ifIndex/history", handler.GetInterfaceHistory)
 		admin.GET("/api/devices/:id/interfaces/:ifIndex/chart", handler.GetInterfaceChart)
+		admin.GET("/api/devices/:id/interfaces/:ifIndex/sflow-chart", handler.GetInterfaceSFlowChart)
 		admin.GET("/api/devices/:id/status-history", handler.GetDeviceStatusHistory)
 
 		admin.POST("/api/alerts/:id/acknowledge", handler.AcknowledgeAlert)
@@ -738,6 +750,8 @@ func setupRoutes(router *gin.Engine, cfg *config.Config, handler *handlers.Handl
 		admin.GET("/api/flows/stats", handler.GetFlowStats)
 		admin.GET("/api/flows/detections", handler.GetFlowDetections)
 		admin.POST("/api/flows/detections/:id/ack", handler.AckFlowDetection)
+		admin.GET("/api/noc/stream", handler.GetNOCStream)
+		admin.GET("/api/noc/snapshot", handler.GetNOCSnapshot)
 		admin.GET("/api/flows/threat-intel", handler.GetThreatIntel)
 		admin.POST("/api/flows/threat-intel", handler.AddThreatIntel)
 		admin.DELETE("/api/flows/threat-intel/:id", handler.DeleteThreatIntel)

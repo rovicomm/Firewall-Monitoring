@@ -264,14 +264,18 @@
             }
 
             var datasets = [
-                { label: 'CPU %', data: cpuData, borderColor: '#f85149', backgroundColor: 'rgba(248,81,73,0.05)', fill: true, tension: 0.3, pointRadius: 0, yAxisID: 'y' },
-                { label: 'Memory %', data: memData, borderColor: '#58a6ff', backgroundColor: 'rgba(88,166,255,0.05)', fill: true, tension: 0.3, pointRadius: 0, yAxisID: 'y' },
-                { label: 'Disk %', data: diskData, borderColor: '#3fb950', backgroundColor: 'rgba(63,185,80,0.05)', fill: true, tension: 0.3, pointRadius: 0, yAxisID: 'y' }
+                { label: 'CPU %', data: cpuData, borderColor: '#f85149', backgroundColor: 'rgba(248,81,73,0.05)', fill: true, tension: 0, pointRadius: 0, yAxisID: 'y' },
+                { label: 'Memory %', data: memData, borderColor: '#58a6ff', backgroundColor: 'rgba(88,166,255,0.05)', fill: true, tension: 0, pointRadius: 0, yAxisID: 'y' },
+                { label: 'Disk %', data: diskData, borderColor: '#3fb950', backgroundColor: 'rgba(63,185,80,0.05)', fill: true, tension: 0, pointRadius: 0, yAxisID: 'y' }
             ];
 
+            var AC = window.AdminCommon;
+            var tickColor = AC ? AC.cssVar('--fwmon-text-faint', '#8b949e') : '#8b949e';
+            var gridColor = AC ? AC.cssVar('--fwmon-grid-stroke', '#1c222b') : '#1c222b';
+            var legendColor = AC ? AC.cssVar('--fwmon-text-dim', '#c9d1d9') : '#c9d1d9';
             var scales = {
-                x: { ticks: { color: '#484f58', font: { size: 10 }, maxRotation: 0, maxTicksLimit: 12 }, grid: { color: '#21262d' } },
-                y: { position: 'left', min: 0, max: 100, ticks: { color: '#484f58', font: { size: 10 } }, grid: { color: '#21262d' } }
+                x: { ticks: { color: tickColor, font: { size: 10 }, maxRotation: 0, maxTicksLimit: 12 }, grid: { color: gridColor } },
+                y: { position: 'left', min: 0, max: 100, ticks: { color: tickColor, font: { size: 10 } }, grid: { color: gridColor } }
             };
 
                 if (latencyData.some(function(v) { return v !== null; })) {
@@ -281,7 +285,7 @@
                         borderColor: '#d29922',
                         backgroundColor: 'rgba(210,153,34,0.05)',
                         fill: false,
-                        tension: 0.3,
+                        tension: 0,
                         pointRadius: 0,
                         borderDash: [4, 2],
                         yAxisID: 'y1'
@@ -303,7 +307,7 @@
                     data: { labels: labels, datasets: datasets },
                     options: {
                         responsive: true, maintainAspectRatio: false,
-                        plugins: { legend: { labels: { color: '#8b949e', boxWidth: 12, padding: 8, font: { size: 11 } } } },
+                        plugins: { legend: { labels: { color: legendColor, boxWidth: 12, padding: 8, font: { size: 11 } } } },
                         scales: scales
                     }
                 });
@@ -399,17 +403,17 @@
             data: {
                 labels: labels,
                 datasets: [
-                    { label: 'In (kbps)', data: netInData, borderColor: '#58a6ff', backgroundColor: 'rgba(88,166,255,0.1)', fill: true, tension: 0.3, pointRadius: 0, borderWidth: 1.5 },
-                    { label: 'Out (kbps)', data: netOutData, borderColor: '#3fb950', backgroundColor: 'rgba(63,185,80,0.1)', fill: true, tension: 0.3, pointRadius: 0, borderWidth: 1.5 }
+                    { label: 'In (kbps)', data: netInData, borderColor: '#58a6ff', backgroundColor: 'rgba(88,166,255,0.1)', fill: true, tension: 0, pointRadius: 0, borderWidth: 1.5 },
+                    { label: 'Out (kbps)', data: netOutData, borderColor: '#3fb950', backgroundColor: 'rgba(63,185,80,0.1)', fill: true, tension: 0, pointRadius: 0, borderWidth: 1.5 }
                 ]
             },
             options: {
                 responsive: true, maintainAspectRatio: false,
                 animation: { duration: 0 },
-                plugins: { legend: { labels: { color: '#8b949e', boxWidth: 10, padding: 8, font: { size: 10 } } } },
+                plugins: { legend: { labels: { color: AC ? AC.cssVar('--fwmon-text-dim', '#c9d1d9') : '#c9d1d9', boxWidth: 10, padding: 8, font: { size: 10 } } } },
                 scales: {
-                    x: { ticks: { color: '#484f58', font: { size: 11 }, maxRotation: 0, maxTicksLimit: 12 }, grid: { color: '#21262d' } },
-                    y: { min: 0, ticks: { color: '#484f58', font: { size: 11 }, callback: function(v) { return v + ' kbps'; } }, grid: { color: '#21262d' } }
+                    x: { ticks: { color: AC ? AC.cssVar('--fwmon-text-faint', '#8b949e') : '#8b949e', font: { size: 11 }, maxRotation: 0, maxTicksLimit: 12 }, grid: { color: AC ? AC.cssVar('--fwmon-grid-stroke', '#1c222b') : '#1c222b' } },
+                    y: { min: 0, ticks: { color: AC ? AC.cssVar('--fwmon-text-faint', '#8b949e') : '#8b949e', font: { size: 11 }, callback: function(v) { return v + ' kbps'; } }, grid: { color: AC ? AC.cssVar('--fwmon-grid-stroke', '#1c222b') : '#1c222b' } }
                 }
             }
         });
@@ -451,21 +455,21 @@
                 data: {
                     labels: labels,
                     datasets: [
-                        { label: 'User', data: sysData.map(function(s) { return s.cpu_user || 0; }), borderColor: '#58a6ff', backgroundColor: 'rgba(88,166,255,0.3)', fill: true, tension: 0.3, pointRadius: 0, borderWidth: 1 },
-                        { label: 'System', data: sysData.map(function(s) { return s.cpu_system || 0; }), borderColor: '#f85149', backgroundColor: 'rgba(248,81,73,0.3)', fill: true, tension: 0.3, pointRadius: 0, borderWidth: 1 },
-                        { label: 'Nice', data: sysData.map(function(s) { return s.cpu_nice || 0; }), borderColor: '#d29922', backgroundColor: 'rgba(210,153,34,0.3)', fill: true, tension: 0.3, pointRadius: 0, borderWidth: 1 },
-                        { label: 'IOWait', data: sysData.map(function(s) { return s.cpu_iowait || 0; }), borderColor: '#bc8cff', backgroundColor: 'rgba(188,140,255,0.3)', fill: true, tension: 0.3, pointRadius: 0, borderWidth: 1 },
-                        { label: 'IRQ', data: sysData.map(function(s) { return s.cpu_irq || 0; }), borderColor: '#ff7b72', backgroundColor: 'rgba(255,123,114,0.3)', fill: true, tension: 0.3, pointRadius: 0, borderWidth: 1 },
-                        { label: 'SoftIRQ', data: sysData.map(function(s) { return s.cpu_softirq || 0; }), borderColor: '#39d4e0', backgroundColor: 'rgba(57,212,224,0.3)', fill: true, tension: 0.3, pointRadius: 0, borderWidth: 1 },
-                        { label: 'Idle', data: sysData.map(function(s) { return s.cpu_idle || 0; }), borderColor: '#484f58', backgroundColor: 'rgba(72,79,88,0.3)', fill: true, tension: 0.3, pointRadius: 0, borderWidth: 1 }
+                        { label: 'User', data: sysData.map(function(s) { return s.cpu_user || 0; }), borderColor: '#58a6ff', backgroundColor: 'rgba(88,166,255,0.3)', fill: true, tension: 0, pointRadius: 0, borderWidth: 1 },
+                        { label: 'System', data: sysData.map(function(s) { return s.cpu_system || 0; }), borderColor: '#f85149', backgroundColor: 'rgba(248,81,73,0.3)', fill: true, tension: 0, pointRadius: 0, borderWidth: 1 },
+                        { label: 'Nice', data: sysData.map(function(s) { return s.cpu_nice || 0; }), borderColor: '#d29922', backgroundColor: 'rgba(210,153,34,0.3)', fill: true, tension: 0, pointRadius: 0, borderWidth: 1 },
+                        { label: 'IOWait', data: sysData.map(function(s) { return s.cpu_iowait || 0; }), borderColor: '#bc8cff', backgroundColor: 'rgba(188,140,255,0.3)', fill: true, tension: 0, pointRadius: 0, borderWidth: 1 },
+                        { label: 'IRQ', data: sysData.map(function(s) { return s.cpu_irq || 0; }), borderColor: '#ff7b72', backgroundColor: 'rgba(255,123,114,0.3)', fill: true, tension: 0, pointRadius: 0, borderWidth: 1 },
+                        { label: 'SoftIRQ', data: sysData.map(function(s) { return s.cpu_softirq || 0; }), borderColor: '#39d4e0', backgroundColor: 'rgba(57,212,224,0.3)', fill: true, tension: 0, pointRadius: 0, borderWidth: 1 },
+                        { label: 'Idle', data: sysData.map(function(s) { return s.cpu_idle || 0; }), borderColor: AC ? AC.cssVar('--fwmon-text-mute', '#484f58') : '#484f58', backgroundColor: 'rgba(72,79,88,0.3)', fill: true, tension: 0, pointRadius: 0, borderWidth: 1 }
                     ]
                 },
                 options: {
                     responsive: true, maintainAspectRatio: false,
-                    plugins: { legend: { labels: { color: '#8b949e', boxWidth: 10, padding: 6, font: { size: 10 } } } },
+                    plugins: { legend: { labels: { color: AC ? AC.cssVar('--fwmon-text-dim', '#c9d1d9') : '#c9d1d9', boxWidth: 10, padding: 6, font: { size: 10 } } } },
                     scales: {
-                        x: { ticks: { color: '#484f58', font: { size: 11 }, maxRotation: 0, maxTicksLimit: 12 }, grid: { color: '#21262d' } },
-                        y: { min: 0, max: 100, stacked: false, ticks: { color: '#484f58', font: { size: 11 }, callback: function(v) { return v + '%'; } }, grid: { color: '#21262d' } }
+                        x: { ticks: { color: AC ? AC.cssVar('--fwmon-text-faint', '#8b949e') : '#8b949e', font: { size: 11 }, maxRotation: 0, maxTicksLimit: 12 }, grid: { color: AC ? AC.cssVar('--fwmon-grid-stroke', '#1c222b') : '#1c222b' } },
+                        y: { min: 0, max: 100, stacked: false, ticks: { color: AC ? AC.cssVar('--fwmon-text-faint', '#8b949e') : '#8b949e', font: { size: 11 }, callback: function(v) { return v + '%'; } }, grid: { color: AC ? AC.cssVar('--fwmon-grid-stroke', '#1c222b') : '#1c222b' } }
                     }
                 }
             });
@@ -631,6 +635,7 @@
                         '</div>' +
                         ifaceControls +
                         '<div class="iface-chart-container" id="chart-container-' + iface.index + '">' +
+                            '<div class="iface-chart-source text-[0.72rem] text-[#8b949e] mb-1" id="chart-source-' + iface.index + '"></div>' +
                             '<canvas id="canvas-' + iface.index + '"></canvas>' +
                         '</div>' +
                     '</div>' +
@@ -817,6 +822,40 @@
         return 'range=' + range;
     }
 
+    // fetchIfaceChart fetches one chart endpoint and resolves to its bucket
+    // array, or null on any error/empty (so the caller can fall back).
+    function fetchIfaceChart(url) {
+        return fetch(url, { credentials: 'same-origin' })
+            .then(function(resp) { return resp.ok ? resp.json() : null; })
+            .then(function(result) {
+                return (result && result.success && Array.isArray(result.data)) ? result.data : null;
+            })
+            .catch(function() { return null; });
+    }
+
+    function renderIfaceChart(ifIndex, canvas, data, source) {
+        var s = normalizeIfaceSeries(data);
+        ifaceBucketMs[ifIndex] = s.bucketMs;
+        ifaceCharts[ifIndex] = FwmonBwChart.render(canvas, {
+            labels: s.labels,
+            rxRate: s.rxRate, txRate: s.txRate,
+            rxTransfer: s.rxTransfer, txTransfer: s.txTransfer,
+            view: currentChartView, rxLabel: 'In', txLabel: 'Out',
+            onZoomSelect: function(lo, hi) { zoomIfaceTo(ifIndex, lo, hi); }
+        });
+        setIfaceChartSource(ifIndex, source);
+    }
+
+    function setIfaceChartSource(ifIndex, source) {
+        var el = document.getElementById('chart-source-' + ifIndex);
+        if (el) el.textContent = source ? ('bandwidth source: ' + source) : '';
+    }
+
+    // loadInterfaceChart prefers sFlow-native counters (flow_if_counters) and
+    // falls back to SNMP interface_stats when sFlow has no data — so sFlow
+    // deployments get agent-pushed bandwidth (working even where SNMP is
+    // host-restricted) while SNMP-only deployments are unchanged. Both endpoints
+    // return the same bucket shape, so rendering is identical.
     function loadInterfaceChart(ifIndex, range) {
         currentChartRange = range;
 
@@ -829,28 +868,23 @@
             delete ifaceCharts[ifIndex];
         }
 
-        fetch('/admin/api/devices/' + deviceId + '/interfaces/' + ifIndex + '/chart?' + chartQuery(ifaceWin, range), { credentials: 'same-origin' })
-            .then(function(resp) {
-                if (!resp.ok) return Promise.reject(new Error('Failed'));
-                return resp.json();
-            })
-            .then(function(result) {
-                if (!result.success || !result.data || result.data.length < 2) {
-                    ifaceBucketMs[ifIndex] = [];
-                    drawChartMessage(canvas, 'Not enough history data');
+        var q = chartQuery(ifaceWin, range);
+        var base = '/admin/api/devices/' + deviceId + '/interfaces/' + ifIndex;
+        fetchIfaceChart(base + '/sflow-chart?' + q).then(function(sflow) {
+            if (sflow && sflow.length >= 2) {
+                renderIfaceChart(ifIndex, canvas, sflow, 'sFlow');
+                return;
+            }
+            fetchIfaceChart(base + '/chart?' + q).then(function(snmp) {
+                if (snmp && snmp.length >= 2) {
+                    renderIfaceChart(ifIndex, canvas, snmp, 'SNMP');
                     return;
                 }
-                var s = normalizeIfaceSeries(result.data);
-                ifaceBucketMs[ifIndex] = s.bucketMs;
-                ifaceCharts[ifIndex] = FwmonBwChart.render(canvas, {
-                    labels: s.labels,
-                    rxRate: s.rxRate, txRate: s.txRate,
-                    rxTransfer: s.rxTransfer, txTransfer: s.txTransfer,
-                    view: currentChartView, rxLabel: 'In', txLabel: 'Out',
-                    onZoomSelect: function(lo, hi) { zoomIfaceTo(ifIndex, lo, hi); }
-                });
-            })
-            .catch(function(e) { console.error('Failed to load interface chart:', e); });
+                ifaceBucketMs[ifIndex] = [];
+                setIfaceChartSource(ifIndex, '');
+                drawChartMessage(canvas, 'Not enough history data');
+            });
+        });
     }
 
     // zoomIfaceTo maps the dragged category-index range to the bucket

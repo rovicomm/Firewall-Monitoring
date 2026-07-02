@@ -14,14 +14,41 @@ import (
 )
 
 type Config struct {
-	Server    ServerConfig
-	SNMP      SNMPConfig
-	Database  DatabaseConfig
-	Auth      AuthConfig
-	Alerts    AlertsConfig
-	Uptime    UptimeConfig
-	Probe     ProbeConfig
-	Retention RetentionConfig
+	Server     ServerConfig
+	SNMP       SNMPConfig
+	Database   DatabaseConfig
+	Auth       AuthConfig
+	Alerts     AlertsConfig
+	Uptime     UptimeConfig
+	Probe      ProbeConfig
+	Retention  RetentionConfig
+	Detect     DetectConfig
+	ThreatFeed ThreatFeedConfig
+}
+
+// DetectConfig holds the operator-tunable sFlow detection-engine thresholds
+// (DETECT_* env). A zero value means "use the detector's built-in default", so
+// only the knobs the operator sets are overridden. These feed detect.Config in
+// the poller's detection cycle.
+type DetectConfig struct {
+	PortScanPorts      int     // DETECT_PORT_SCAN_PORTS — distinct dst ports from one src (default 100)
+	SuperSpreaderHosts int     // DETECT_SUPER_SPREADER_HOSTS — distinct dst hosts (default 100)
+	DataExfilBytes     int64   // DETECT_DATA_EXFIL_BYTES — outbound (src,dst) bytes (default 1 GiB)
+	BeaconMinSamples   int     // DETECT_BEACON_MIN_SAMPLES (default 8)
+	BeaconMaxAvgBytes  int     // DETECT_BEACON_MAX_AVG_BYTES (default 1500)
+	BeaconMaxCV        float64 // DETECT_BEACON_MAX_CV (default 0.35)
+	CapacityThreshold  float64 // DETECT_CAPACITY_THRESHOLD — utilisation fraction (default 0.80)
+}
+
+// ThreatFeedConfig controls the optional auto-population of the threat-intel feed
+// from free open-source bad-IP lists (THREAT_FEEDS_* env). Opt-in: the server
+// makes no outbound feed requests unless Enabled is set.
+type ThreatFeedConfig struct {
+	Enabled       bool          // THREAT_FEEDS_ENABLED (default false — opt-in external egress)
+	Interval      time.Duration // THREAT_FEEDS_INTERVAL (default 12h)
+	TTLDays       int           // THREAT_FEEDS_TTL_DAYS — entries expire if not re-fed (default 14)
+	ExtraURLs     string        // THREAT_FEEDS_EXTRA_URLS — CSV of name|url|category|severity to add to the defaults
+	DisableBundle bool          // THREAT_FEEDS_DISABLE_BUNDLE — if true, use ONLY ExtraURLs (skip the built-in list)
 }
 
 type ServerConfig struct {
@@ -145,6 +172,16 @@ type RetentionConfig struct {
 	// auto-archived with a warning log so the operator can
 	// reconstruct the "stale unack" event from the logs.
 	UnackAlertDays int // unack alerts (default 90)
+	// H4 of the 2026-07-01 audit: the three sFlow-analytics tables that had no
+	// retention path and grew unbounded. Terminal '1d' flow rollups are keyed by
+	// the full conversation tuple (one row per distinct conversation per day),
+	// flow_detections appends every 5-min detection cycle, and flow_agent_drops
+	// appends per (agent, sampling_rate, window). The rollup default is a year —
+	// rollups ARE the long-term flow history; detections and agent-drop windows
+	// are operational events with shorter useful lives.
+	FlowRollupDays    int // flow_rollups     (default 365)
+	FlowDetectionDays int // flow_detections  (default 90)
+	AgentDropsDays    int // flow_agent_drops (default 30)
 }
 
 type AuthConfig struct {
@@ -322,6 +359,26 @@ func Load() *Config {
 			// operator doesn't accidentally shorten unack
 			// alert retention to 30 days.
 			UnackAlertDays: getIntEnv("RETENTION_UNACK_ALERT_DAYS", 90),
+			// H4 of the 2026-07-01 audit: see the field docs above.
+			FlowRollupDays:    getIntEnv("RETENTION_FLOW_ROLLUP_DAYS", 365),
+			FlowDetectionDays: getIntEnv("RETENTION_FLOW_DETECTION_DAYS", 90),
+			AgentDropsDays:    getIntEnv("RETENTION_AGENT_DROPS_DAYS", 30),
+		},
+		Detect: DetectConfig{
+			PortScanPorts:      getIntEnv("DETECT_PORT_SCAN_PORTS", 0),
+			SuperSpreaderHosts: getIntEnv("DETECT_SUPER_SPREADER_HOSTS", 0),
+			DataExfilBytes:     int64(getIntEnv("DETECT_DATA_EXFIL_BYTES", 0)),
+			BeaconMinSamples:   getIntEnv("DETECT_BEACON_MIN_SAMPLES", 0),
+			BeaconMaxAvgBytes:  getIntEnv("DETECT_BEACON_MAX_AVG_BYTES", 0),
+			BeaconMaxCV:        getFloatEnv("DETECT_BEACON_MAX_CV", 0),
+			CapacityThreshold:  getFloatEnv("DETECT_CAPACITY_THRESHOLD", 0),
+		},
+		ThreatFeed: ThreatFeedConfig{
+			Enabled:       getBoolEnv("THREAT_FEEDS_ENABLED", false),
+			Interval:      getDurationEnv("THREAT_FEEDS_INTERVAL", 12*time.Hour),
+			TTLDays:       getIntEnv("THREAT_FEEDS_TTL_DAYS", 14),
+			ExtraURLs:     getEnv("THREAT_FEEDS_EXTRA_URLS", ""),
+			DisableBundle: getBoolEnv("THREAT_FEEDS_DISABLE_BUNDLE", false),
 		},
 		Auth: AuthConfig{
 			AdminUsername:         getEnv("ADMIN_USERNAME", "admin"),

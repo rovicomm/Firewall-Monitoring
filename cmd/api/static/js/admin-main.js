@@ -99,6 +99,11 @@
     });
 
     function loadPageData(page) {
+        // Close the NOC live stream when navigating away so the SSE connection
+        // isn't left open in the background.
+        if (page !== 'noc' && window.FwmonNOC && window.FwmonNOC.stop) {
+            window.FwmonNOC.stop();
+        }
         switch(page) {
             case 'dashboard': loadDashboard(); break;
             case 'devices': loadDevices(); break;
@@ -120,6 +125,7 @@
                     }
                 });
                 break;
+            case 'noc': if (window.FwmonNOC && window.FwmonNOC.init) window.FwmonNOC.init(); break;
             case 'settings': loadSettings(); break;
             case 'reports': if (window.AdminReports && window.AdminReports.init) window.AdminReports.init(); break;
             case 'alerts': wireAlertsAnalyticsPage(); loadAlerts(); break;
@@ -551,9 +557,9 @@
                 actAlerts.push(alertMap[b] || 0);
             });
             createChart('dashboard-activity-chart', 'line', actLabels, [
-                {label:'Syslog',data:actSyslog,borderColor:'#4c8dff',fill:true,tension:0.3},
-                {label:'Traps',data:actTraps,borderColor:'#e7b53c',fill:true,tension:0.3},
-                {label:'Alerts',data:actAlerts,borderColor:'#f2555a',fill:true,tension:0.3}
+                {label:'Syslog',data:actSyslog,borderColor:'#4c8dff',fill:true,tension: 0},
+                {label:'Traps',data:actTraps,borderColor:'#e7b53c',fill:true,tension: 0},
+                {label:'Alerts',data:actAlerts,borderColor:'#f2555a',fill:true,tension: 0}
             ]);
 
             // Device status doughnut
@@ -613,9 +619,11 @@
                 ds.tension = 0.4; // smooth curve
             });
         } else if (isDoughnut) {
+            var ac = window.AdminCommon || {};
+            var borderCol = ac.cssVar ? ac.cssVar('--fwmon-card-bg', '#161b22') : '#161b22';
             datasets.forEach(function(ds) {
                 ds.borderWidth = 3;
-                ds.borderColor = '#161b22';
+                ds.borderColor = borderCol;
                 ds.hoverBorderWidth = 0;
             });
         }
@@ -878,23 +886,37 @@
                 }
             });
 
-            // Diff device statuses
+            // Diff device statuses + collect per-device open-alert severity.
             var deviceChanges = [];
             var devMap = {};
-            (data.devices || []).forEach(function(d) { devMap[d.id] = d.status; });
+            var alertSev = {};
+            (data.devices || []).forEach(function(d) {
+                devMap[d.id] = d.status;
+                if (d.alert_severity) alertSev[d.id] = d.alert_severity;
+            });
             currentDevices.forEach(function(d) {
                 var newStatus = devMap[d.id];
                 if (newStatus && newStatus !== d.status) {
                     deviceChanges.push({ id: d.id, status: newStatus, oldStatus: d.status });
                     d.status = newStatus;
                 }
+                // Keep the in-memory device's alert severity current so a later
+                // diagram re-render (buildElements) paints the right colour.
+                d.alert_severity = alertSev[d.id] || '';
             });
 
             // FWDiagram may not be loaded yet — diagram is lazy-loaded
             // (v0.10.214, bundle C3). Status updates only run if the
             // operator has actually opened the Connections tab.
-            if ((connChanges.length > 0 || deviceChanges.length > 0) && window.FWDiagram) {
-                FWDiagram.updateStatuses(connChanges, deviceChanges);
+            if (window.FWDiagram) {
+                if (connChanges.length > 0 || deviceChanges.length > 0) {
+                    FWDiagram.updateStatuses(connChanges, deviceChanges);
+                }
+                // Alert-severity overlay must refresh even when NO status changed
+                // (e.g. an alert is acked/resolved while the device stays online),
+                // else a cleared alert would keep pulsing. Cheap: it just diffs
+                // node data attrs and (re)starts/stops pulse loops.
+                if (FWDiagram.applyAlertSeverities) FWDiagram.applyAlertSeverities(alertSev);
             }
 
             // Refresh VPN badges on device nodes
@@ -1340,12 +1362,21 @@
                 });
             }
         }).then(function() {
+            // Sites list backs the NOC "View flows" site filter + its chip label.
+            if (currentSites.length === 0) {
+                return apiFetch(API_BASE + '/sites').then(function(sr) {
+                    currentSites = sr && sr.data ? sr.data : [];
+                }).catch(function() {});
+            }
+        }).then(function() {
             populateFilterProbes('flows-filter-probe');
             populateFilterDevices('flows-filter-device');
+            populateFilterSites('flows-filter-site');
             // Surface to admin-flows.js for chip labels.
             window.adminMainState = window.adminMainState || {};
             window.adminMainState.devices = currentDevices;
             window.adminMainState.probes = currentProbes;
+            window.adminMainState.sites = currentSites;
         });
     }
 
@@ -1467,7 +1498,7 @@
             var timeBps = (d.bytes_over_time || []).map(function(b) {
                 return (b.count * 8) / intervalSec;
             });
-            createChart('flows-bytes-time-chart','line',timeLabels,[{label:'Throughput',data:timeBps,borderColor:'#58a6ff',backgroundColor:'rgba(88,166,255,0.1)',fill:true,tension:0.3}],{
+            createChart('flows-bytes-time-chart','line',timeLabels,[{label:'Throughput',data:timeBps,borderColor:'#58a6ff',backgroundColor:'rgba(88,166,255,0.1)',fill:true,tension: 0}],{
                 scales: {
                     x: { ticks: { color: '#484f58', font:{size:10}, maxRotation: 0 }, grid: { color: '#21262d' } },
                     y: { ticks: { color: '#484f58', font:{size:10}, callback: bpsTickCallback }, grid: { color: '#21262d' }, beginAtZero: true }
@@ -1557,6 +1588,15 @@
         var currentVal = sel.value;
         sel.innerHTML = '<option value="">All Devices</option>' + currentDevices.map(function(d) {
             return '<option value="' + d.id + '"' + (d.id == currentVal ? ' selected' : '') + '>' + escapeHtml(d.name) + '</option>';
+        }).join('');
+    }
+
+    function populateFilterSites(selectId) {
+        var sel = document.getElementById(selectId);
+        if (!sel) return;
+        var currentVal = sel.value;
+        sel.innerHTML = '<option value="">All Sites</option>' + currentSites.map(function(s) {
+            return '<option value="' + s.id + '"' + (s.id == currentVal ? ' selected' : '') + '>' + escapeHtml(s.name) + '</option>';
         }).join('');
     }
 
@@ -2179,7 +2219,7 @@
 
             var labels = (d.over_time || []).map(function(b) { return formatBucketTime(b.bucket); });
             var counts = (d.over_time || []).map(function(b) { return b.count; });
-            createChart('alerts-trend-chart','line',labels,[{label:'Alerts',data:counts,borderColor:'#f85149',backgroundColor:'rgba(248,81,73,0.1)',fill:true,tension:0.3}]);
+            createChart('alerts-trend-chart','line',labels,[{label:'Alerts',data:counts,borderColor:'#f85149',backgroundColor:'rgba(248,81,73,0.1)',fill:true,tension: 0}]);
 
             var typeLabels = (d.by_type || []).map(function(t) { return t.key || 'unknown'; });
             var typeCounts = (d.by_type || []).map(function(t) { return t.count; });
@@ -2409,6 +2449,24 @@
                     return '<div class="toggle-row"><label>' + s.label + '</label><input type="checkbox" name="' + s.key + '" ' + (savedVal === 'true' ? 'checked' : '') + '></div>';
                 }
                 return '<div class="setting-item"><label>' + s.label + '</label><input type="number" name="' + s.key + '" value="' + escapeHtml(savedVal) + '" step="' + s.step + '" min="' + s.min + '" max="' + s.max + '"></div>';
+            }).join('');
+
+            // sFlow detection thresholds. Blank input = use the built-in/env
+            // default (shown as the placeholder); a value overrides it live.
+            document.getElementById('settings-detection').innerHTML = [
+                { key: 'detect_port_scan_ports', label: 'Port scan — distinct dst ports', def: '100', step: '1' },
+                { key: 'detect_super_spreader_hosts', label: 'Super-spreader — distinct dst hosts', def: '100', step: '1' },
+                { key: 'detect_data_exfil_bytes', label: 'Data exfil — outbound bytes (1073741824 = 1 GiB)', def: '1073741824', step: '1' },
+                { key: 'detect_beacon_min_samples', label: 'C2 beacon — min flows', def: '8', step: '1' },
+                { key: 'detect_beacon_max_avg_bytes', label: 'C2 beacon — max avg bytes', def: '1500', step: '1' },
+                { key: 'detect_beacon_max_cv', label: 'C2 beacon — max interval CV (0-5)', def: '0.35', step: '0.01' },
+                { key: 'detect_capacity_threshold', label: 'Capacity — utilisation fraction (0-1)', def: '0.80', step: '0.01' }
+            ].map(function(s) {
+                var found = settings.find(function(x) { return x.key === s.key; });
+                var savedVal = found ? found.value : '';
+                return '<div class="setting-item"><label>' + s.label + '</label>' +
+                    '<input type="number" name="' + s.key + '" value="' + escapeHtml(savedVal) +
+                    '" placeholder="default ' + s.def + '" step="' + s.step + '" min="0"></div>';
             }).join('');
 
             return apiFetch(API_BASE + '/display-settings');
@@ -2645,6 +2703,14 @@
     // Cytoscape is lazy-loaded (v0.10.214, bundle C3). The diagram bundle
     // (~421 KB) only fetches the first time an operator opens the
     // Connections tab. Subsequent draws are cached.
+    // getConnFocusParam parses ?focus=site:ID | device:ID off the Connections URL
+    // (set when the operator clicks "View on map" / a device in the NOC tab).
+    function getConnFocusParam() {
+        var m = /[?&]focus=(site|device):([^&]+)/.exec(window.location.search || '');
+        if (!m) return null;
+        return { kind: m[1], id: decodeURIComponent(m[2]) };
+    }
+
     function drawConnectionDiagram() {
         if (currentDevices.length === 0) {
             var host = document.getElementById('connection-diagram');
@@ -2675,6 +2741,13 @@
                 function(deviceId, offnetOnly) { FWDiagram.Panels.showRichVPNDetailPanel(deviceId, offnetOnly, currentDevices, currentVpnMap); }
             );
             FWDiagram.render(currentDevices, currentConnections, deviceSiteMap, currentVpnMap, siteNames);
+            // Seed the alert-severity overlay immediately (don't wait for the first
+            // 15s poll) so devices already alerting pulse on first open.
+            pollConnectionStatuses();
+            // Apply a deep-link focus (?focus=site:ID | device:ID) from the NOC tab.
+            // focusNode queues internally until layout completes if needed.
+            var focus = getConnFocusParam();
+            if (focus) FWDiagram.focusNode(focus.kind, focus.id);
         }).catch(function(err) {
             console.error('Failed to load network diagram bundle:', err);
             if (diagramHost) {
@@ -2831,7 +2904,11 @@
         document.querySelectorAll('#settings-spike input').forEach(function(input) {
             settings.push({ key: input.name, value: input.type === 'checkbox' ? String(input.checked) : input.value, category: 'spike', type: input.type === 'checkbox' ? 'bool' : 'string' });
         });
-        
+        document.querySelectorAll('#settings-detection input').forEach(function(input) {
+            // value may be "" (blank = use default) — sent through so the server clears any prior override.
+            settings.push({ key: input.name, value: input.value.trim(), category: 'detection', type: 'string' });
+        });
+
         var tzSel = document.getElementById('display-timezone');
         if (tzSel && tzSel.value) {
             settings.push({ key: 'display_timezone', value: tzSel.value, category: 'display', type: 'string' });
@@ -3001,7 +3078,7 @@
         // sites, irc) are served as their own HTML documents and never reach
         // this code, so they must NOT be mapped here (see SPA_PAGES).
         var pageMap = { 'dashboard':'dashboard', 'devices':'devices', 'connections':'connections',
-            'settings':'settings', 'reports':'reports', 'syslog':'syslog', 'flows':'flows', 'alerts':'alerts', 'traps':'traps',
+            'settings':'settings', 'reports':'reports', 'syslog':'syslog', 'flows':'flows', 'noc':'noc', 'alerts':'alerts', 'traps':'traps',
             'alert-policies':'alert-policies', 'maintenance':'maintenance', 'audit':'audit' };
         var page = pageMap[lastSegment];
         if (page) {
@@ -3902,7 +3979,7 @@
     // full-page navigation. Keep this set in sync with the page divs + the
     // loadPageData() switch.
     var SPA_PAGES = { dashboard:1, devices:1, connections:1,
-        settings:1, reports:1, syslog:1, flows:1, alerts:1, traps:1,
+        settings:1, reports:1, syslog:1, flows:1, noc:1, alerts:1, traps:1,
         'alert-policies':1, maintenance:1, audit:1 };
 
     document.addEventListener('click', function(ev) {

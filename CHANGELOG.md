@@ -4,6 +4,227 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.542] - 2026-07-01
+
+### Fixed
+- **sFlow agent drop monitoring actually works now (audit 2026-07-01 finding M2).** The `sampling_backoff` detector read `flow_agent_drops`, but nothing in production ever wrote it — the promised aggregation of `FlowSample.Drops` was a TODO — so `SFLOW_SAMPLING_BACKOFF` could never fire while operators believed drop monitoring was active, and agent-side traffic under-reporting went unnoticed. The flow-ingest handler now folds each batch's drops counters into `flow_agent_drops`. The sFlow v5 drops field is a **cumulative** per-agent counter, so the handler tracks the last seen value per agent and stores only the positive delta per batch (counter regression = agent restart → re-baseline), in a bounded tracking map. End-to-end regression test: ingest two batches with a growing counter → the detector fires.
+- **Threat-intel matching is no longer an O(feed-size) scan on the ingest hot path (audit 2026-07-01 finding M4).** `Matcher.Match` — called twice per flow sample, synchronously, in the ingest handler — scanned a flat slice to the end on every miss; with the default feeds' tens of thousands of prefixes that burned a full CPU core at a few thousand samples/sec. Prefixes are now bucketed by bit length into maps keyed on the masked prefix: a lookup is one map probe per distinct prefix length present in the feed (a handful), independent of feed size, still lock-free and allocation-free. Overlapping prefixes now return the most specific match, and IPv4-mapped IPv6 addresses match the IPv4 buckets.
+- **A duplicate feed entry no longer aborts an entire threat-feed sync on PostgreSQL (audit 2026-07-01 finding M5).** Feed normalization masks prefixes, so distinct lines can collapse to the same (cidr, source) key — and PostgreSQL rejects a multi-row `INSERT ... ON CONFLICT DO UPDATE` that touches the same key twice, rolling back the whole feed's upsert every sync until the feed's indicators silently TTL-expired out of the matcher (SQLite tolerated it, so dev/tests never caught it — the invariant-4 dialect divergence). `UpsertThreatIntelBatch` now dedups the batch first, keeping the first occurrence.
+
+## [0.10.541] - 2026-07-01
+
+### Fixed
+- **DB failures no longer render as an all-zero "live" NOC dashboard (audit 2026-07-01 finding M10).** `GetNOCSnapshotFiltered` discarded every query error and always returned `(snap, nil)`, so during a statement-timeout or outage the hub broadcast a zeroed snapshot — overwriting the last good frame — while the badge said "● live" and the site grid claimed "No sites or devices yet"; the hub's keep-last-good branch and the one-shot handler's 500 branch were dead code. The core flow aggregate, device status counts, and site breakdown now propagate errors (the top-N/country sub-queries stay tolerant by design), the hub keeps the last good snapshot, and compute failures are logged rate-limited to once per minute.
+- **The NOC broadcaster no longer taxes the database while nobody is watching (audit 2026-07-01 finding M11).** The hub ran its ~15 aggregate scans — including two `COUNT(DISTINCT)` over the 5-minute flow window — every 5 seconds, 24/7, subscriber or not, and every `ALLOW_MULTI_API` follower duplicated the full load against the shared prod Postgres. Ticks now compute only while at least one SSE subscriber is connected; the first subscriber (0→1) gets a freshly computed snapshot inline. This also zeroes the follower duplication without breaking follower SSE the way primary-gating the hub would have.
+- **Trap rate-limiter drops are now operator-visible (audit 2026-07-01 finding M29).** Drops from token exhaustion and from the 10k-source map cap were completely silent — no log, no metric — despite three code/CHANGELOG claims to the contrary, so legitimate traps lost during a link-flap storm or a spoof-flood lockout left zero trace. Every drop now increments `fwmon_trap_ratelimit_drops_total{reason="rate"|"cap"}` on the trap-receiver's `/metrics`, and a summary log line fires at most once per minute so a flood can't turn the defense into a log-volume DoS.
+
+## [0.10.540] - 2026-07-01
+
+### Fixed
+- **Rejected and decommissioned probes can no longer resurrect themselves from the network side (audit 2026-07-01 finding M7).** Three gates were missing:
+  - The unauthenticated key-based **register** endpoint unconditionally flipped any not-already-online probe back to `approved`+`online` — so a probe the admin explicitly REJECTED (rejection leaves the registration key valid) restored full ingestion just by re-POSTing register. It now returns **403** for rejected and **410** for decommissioned/disabled probes; reactivation goes only through the admin UI (approve / re-commission).
+  - The **heartbeat** wrote `status='online'` + fresh `last_seen` unconditionally, undoing an admin decommission within 30 seconds — permanently, since the fresh `last_seen` also kept the probe immune to the stale-probe sweep. It now returns **410**.
+  - **validateProbe** (gating every ingestion endpoint) checked only `approval_status` — which decommission deliberately leaves `approved` to preserve telemetry attribution — so retired/disabled probes kept ingesting and looking live. It now refuses when `decommissioned_at` is set or `enabled` is false. `RecommissionProbe` already restores both flags, so the re-commission flow is unchanged. Regression tests: `handlers_probes_lifecycle_m7_test.go`.
+- **Decommissioning a probe no longer produces a PROBE_DATA_LAG alert storm forever (audit 2026-07-01 finding M28).** `CheckProbeDataFlow` iterated all `approval_status='approved'` probes — including soft-decommissioned ones, whose `last_data_received` is frozen by design — so every retired probe re-fired the lag alert on each cooldown expiry until hard-deleted (exactly what soft-decommission exists to avoid). Retired/disabled probes are now skipped; regression test with an active-lagging-probe positive control.
+
+## [0.10.539] - 2026-07-01
+
+### Fixed
+- **Direct-send metric endpoints now have batch idempotency (audit 2026-07-01 finding L17, server half of the M19 pair).** The eight time-series metric endpoints (system status, interface stats, VPN statuses, HA statuses, processor stats, hardware sensors, security stats, SD-WAN health) run the same AUDIT-042 `batchDedupCheck`/`markBatchIfOK` pair the event endpoints use — previously a collector timeout after a server-side commit meant the buffered replay inserted every row twice, with duplicated cumulative interface counters skewing all delta-based bandwidth math. Pairs with collector v1.2.156, which sends a content-derived `X-Probe-Batch-ID` on those routes; a no-op for older collectors (no header ⇒ no dedup), so mixed-version deployments are unaffected. The current-state upsert endpoints (interface addresses, license info) are deliberately excluded — replays there are idempotent by design.
+
+## [0.10.538] - 2026-07-01
+
+### Fixed
+- **One bad row can no longer reject (and poison-loop) an entire ingestion batch (audit 2026-07-01 finding M26).** The M4/M5 batch rewrites made the plural savers all-or-nothing: on partitioned prod Postgres a single row outside the existing partition range — a clock-skewed collector, or a spillover replay after its month's partition was dropped (no DEFAULT partition exists) — failed the whole INSERT, the handler 500'd, the collector buffered the batch as retryable, and its drain requeued the poison item forever: that metric type's ingestion stopped entirely. All **14** plural batch savers now share `batchInsertWithFallback`: the multi-row INSERT remains the fast path; on failure it retries per-row, logging and dropping only the unsalvageable rows (the pre-rewrite semantics), and returns an error only when *every* row fails. Regression test `TestBatchInsertWithFallback_M26` forces a poison batch through a unique-index violation.
+- **Ingestion batch truncation is no longer silent (audit 2026-07-01 finding M1).** Flows, flow counters, pings, interface addresses, interface stats, and system statuses truncated oversize batches with no log or alert — then returned 200 and marked the idempotency batch ID processed, so the collector could never resend the tail: permanent, invisible loss whenever `PROBE_MAX_BATCH_SIZE` was raised above the server's cap. All eight capped endpoints now share `truncateProbeBatch`, which logs every truncation and records the operator-visible probe alert (the pre-existing traps/syslog behavior) on >20% overshoot. A 413-reject was deliberately avoided — live pre-fix collectors treat non-2xx as retryable and would requeue oversize batches forever.
+
+## [0.10.537] - 2026-07-01
+
+### Fixed
+- **Direct-link connection traffic charts no longer render cumulative counters as per-bucket transfer (audit 2026-07-01 finding H10 — the last open HIGH).** `GetConnectionTraffic`'s direct-family path (ethernet/lag/l2vlan/bridge/wan) summed `interface_stats` bucket averages straight through — but those are **raw cumulative SNMP counters**, while the endpoint's `VPNChartBucket` contract is per-bucket deltas (the tunnel path LAG()s; both the connection-detail page and the diagram side panel divide `in_bytes` by the bucket interval for Mbps). A member interface with 2 TB lifetime InBytes rendered every hour bucket as ~2 TB transferred / a monotonically growing multi-Gbps flat line. `interfaceTrafficWindow` now deltas consecutive buckets **per interface** before summing across interfaces, clamping negative differences (counter resets/wraps) to 0 and dropping each interface's baseline bucket — identical semantics to the tunnel path. The regression test that previously pinned the cumulative pass-through now asserts exact delta totals, including a mid-series counter-reset clamp and that the dest endpoint's large cumulative counters no longer leak into the aggregate.
+- **Tunnel/overlay connection traffic now populates `bucket_ms` (audit 2026-07-01 finding M12, same endpoint).** The LAG() SELECT had no bucket_ms column, so every row serialized 0 and the 3-mode charts' `normalizeDeltas` fell back to a hardcoded 60-second interval — exactly 60× inflated Mbps on the hourly-bucketed 7d/30d ranges (5× on a 5-minute poll cadence), and inconsistent with the direct path side by side. Backfilled from the bucket string via `parseBucketToMillis`, the same way `GetInterfaceChartWindow` does.
+
+## [0.10.536] - 2026-07-01
+
+### Docs
+- **Marked audit findings H6 and H7 resolved in `docs/audit-2026-07-01-consolidated.md`** — both fixed collector-side in v1.2.154 (per-source rate-limiter idle eviction was dead code due to an unsatisfiable stored-tokens predicate; spillover-queue replay loaded the entire spool into RAM at startup). See the collector CHANGELOG for the full details. All ten HIGH findings of the 2026-07-01 audit except H10 are now resolved.
+
+## [0.10.535] - 2026-07-01
+
+### Fixed
+- **An IRC outage can no longer wedge admin handlers, alert delivery, and graceful shutdown (audit 2026-07-01 finding H5).** `sendAutoStatus` held `Manager.mu.RLock` across the N+1-query status provider *and* every `Privmsg` send. In the pinned go-ircevent version a send parks forever once the connection's write channel loses its consumer during an outage (and the `DISCONNECTED` callback that would nil the conn never fires in this library version) — so statusLoop parked while holding the read lock, the next writer (`ReloadCommands`/`RestartBot` from admin HTTP handlers) blocked, and RWMutex writer-queueing then hung every subsequent reader: IRC alert delivery, `GetBot`, `Manager.Stop`, and shutdown, until SIGKILL. The due (conn, channel) pairs are now snapshotted under the lock and all DB/network work runs lock-free, gated on `conn.Connected()` — a parked send can stall auto-status only, nothing else.
+- **A panic or nil-deref in an IRC event callback no longer crashes the whole fwmon-api process (audit 2026-07-01 finding M8).** go-ircevent runs each callback in a bare goroutine with no recover, bypassing the REL-01 SafeGo containment — and the callbacks dereferenced `b.Conn` without the bot mutex while `Stop`/`RestartBot`/`onQuit` nil it concurrently, so an admin restarting a bot mid-`!status` nil-deref'd and took down ingestion, the admin UI, SSE NOC, and alerting. Every `AddCallback` closure now recovers first (`logging.Recover("irc-callback-*")`), and `onConnected`/`onPrivmsg`/`handleCommand`/`isAdmin`/`onJoin` snapshot `b.Conn` under `b.mu.RLock` with a nil-check before use — the pattern `SendMessage` and `onQuit` already followed.
+
+## [0.10.534] - 2026-07-01
+
+### Fixed
+- **Poller advisory work-lock no longer leaks across pooled connections (audit 2026-07-01 finding H9).** `pg_try_advisory_lock`/`pg_advisory_unlock` are session-scoped, but both ran through GORM's connection pool, so during a busy poll cycle the unlock routinely landed on a *different* Postgres backend than the lock. `pg_advisory_unlock` on a non-owning session returns `false` with only a WARNING — no SQL error — so the failed release was invisible: the lock sat on an idle pooled connection for up to 5 minutes and the next tick logged "Skipping poll cycle: another poller holds the work lock" and silently skipped the **entire** cycle (polling, offline detection, rollups, flow detection, threat feeds, cleanup) in a single-poller deployment. `TryAcquirePollerWorkLock` now pins a dedicated `*sql.Conn` — the exact pattern its sibling `AcquireAPISingletonLock` documents for this exact hazard — and returns a release func that unlocks on that same backend, checks the unlock's boolean, and returns the connection to the pool.
+- **A panicked poller loop no longer becomes a permanent zombie behind green health checks (audit 2026-07-01 finding M30).** REL-01's SafeGo contained a `Start()`-loop panic but never restarted the loop, and `/readyz` only pinged the DB — so one bad tick silently killed polling, alerting, rollups, and cleanup forever while orchestrators and Prometheus saw green. Two complementary fixes: (1) the loop goroutine is now **supervised** — panic recovered per attempt, restarted with capped exponential backoff (1s→1m), clean exit only on `Stop()`; (2) `/readyz` now also requires a **loop heartbeat** within max(3× poll interval, 10 min), stamped at loop start, before each select wait, and when leader-locked work is picked up — a halted *or wedged* loop flips the daemon to not-ready. Regression test `TestPollerLoopHeartbeat_M30`.
+- **`/readyz` DB probes are now bounded and the observability server has a write timeout (audit 2026-07-01 finding L15, same lines as M30).** Both the poller's and trap-receiver's readiness closures use `PingContext` with a 2-second deadline instead of an unbounded `Ping()` (which blocked forever when the pool was wedged — hanging the probe and leaking a goroutine per scrape instead of answering 503), and `StartObservabilityServer` sets `WriteTimeout: 30s`.
+
+## [0.10.533] - 2026-07-01
+
+### Fixed
+- **The three sFlow-analytics tables with no retention path no longer grow without bound (audit 2026-07-01 finding H4).** `flow_rollups` terminal `'1d'` rows (one row per distinct conversation per day — 10^5–10^6 rows/day on a busy network), `flow_detections` (appended every 5-minute detection cycle, only ever flagged acknowledged), and `flow_agent_drops` (one row per agent/sampling-rate/window; the "bounded by agent count" model comment was wrong) were all absent from `CleanupOldData` — the same unbounded-growth shape as the historical `syslog_messages` incident. They now age out through the batched-delete cleanup path behind three new knobs, each documented in `config.env.example` (0 inherits `RETENTION_DEFAULT_DAYS`):
+  - `RETENTION_FLOW_ROLLUP_DAYS` (default **365** — rollups are the long-term flow history; the cutoff covers every interval_type so stale 5m/1h rows are also dropped even if promotion were broken)
+  - `RETENTION_FLOW_DETECTION_DAYS` (default **90**, ages on `detected_at`)
+  - `RETENTION_AGENT_DROPS_DAYS` (default **30**, ages on `window_start`)
+  - The batched cleanup helper is now column-parameterized (`batchedDeleteOlderThanOn`) since these tables age on non-`timestamp` columns. Regression test: `cleanup_flow_tables_h4_test.go`.
+
+## [0.10.532] - 2026-07-01
+
+### Fixed
+- **Flow-rollup and syslog-summary aggregation can no longer silently double-count, lose, or destroy historical data (audit 2026-07-01 findings H1, H2, H3).** All four paginated GROUP BY aggregations (`aggregateFlowsToRollup`, `aggregateRollupsUp`, `aggregateSyslogToSummary`, `promoteSyslogSummaries`) now share one correctness shape:
+  - **Deterministic pagination (H1):** every paged aggregate carries an `ORDER BY` over its full group key — previously PostgreSQL's hash/parallel aggregation gave no cross-query ordering, so `LIMIT/OFFSET` pages could overlap (double-counted bytes) or skip groups (silently lost) whenever a cycle exceeded one page (>50k flow groups — guaranteed in backlog-recovery cycles after downtime).
+  - **Watermark-scoped immutable source set (H2b):** a `MAX(id)` watermark is captured first and every read AND the final delete are scoped to `id <= watermark`, so rows arriving mid-pass — e.g. a collector replaying its store-and-forward backlog with old timestamps — are never deleted un-aggregated; they wait for the next cycle. Previously the blanket `timestamp < cutoff` delete destroyed them.
+  - **Single-transaction all-or-nothing pass (H2a):** page inserts and the consumed-row delete commit in one transaction. A mid-pass failure now rolls back completely and the next cycle retries identical work — previously committed pages survived while raw rows stayed, so the retry double-counted every already-inserted group.
+  - **Promote-step page-1 destruction (H3):** `promoteSyslogSummaries` ran an *unscoped* delete inside each page's transaction, so page 1's commit destroyed every still-un-promoted hourly group beyond the first 5000 — unrecoverably, since the raw syslog behind them was already consumed. This was the same bug fixed in `aggregateSyslogToSummary` as M2 of the 2026-06-23 audit; the promote step had been missed. It now uses the shared shape with one scoped delete after all pages.
+  - Regression tests: `rollup_integrity_h1h2h3_test.go` (multi-page no-loss/no-double-count on all three paths, byte-total preservation) with page sizes now test-shrinkable package vars (`flowRollupPageSize`, `syslogPromotePageSize`).
+
+## [0.10.531] - 2026-07-01
+
+### Docs
+- **Recorded a maintainer-workflow lesson in `tasks/lessons.md`:** inspect external PR commit messages for attribution trailers before merging; when present, squash-merge and hand-edit the squash message rather than merge-committing the original commit verbatim. (Context: PR #50's commit body carried an attribution trailer that a plain merge preserved into master history; resolved via a one-time authorized history rewrite that kept the contributor's authorship intact.)
+
+## [0.10.530] - 2026-07-01
+
+### Fixed
+- **Fresh `docker compose up` no longer crash-loops on first boot when no `ADMIN_PASSWORD` is set (audit 2026-07-01 finding H8).** The `/data` bind mount is auto-created `root:root` by Docker, shadowing the image-layer chown, and the entrypoint only chowned `/data/firewall-mon.db*` + `/config` — so `fwmon-api` hit EACCES persisting the auto-generated admin password to `/data/.admin-password`, `log.Fatalf`'d, and `restart: unless-stopped` looped forever. The entrypoint now applies a runtime **non-recursive** `chown fwmon:fwmon /data` (leaving `/data/pgdata` postgres-owned). *Contributed by @rovicomm in [#50](https://github.com/xphox2/Firewall-Monitoring/pull/50), who independently found and fixed the issue the audit flagged as H8 — the audit report is updated to mark H8 resolved with credit.*
+
+## [0.10.529] - 2026-07-01
+
+### Docs
+- **Recorded a tooling lesson in `tasks/lessons.md`:** never round-trip a UTF-8 source file through Windows PowerShell 5.1 `Get-Content`/`Set-Content` — a BOM-less UTF-8 file is read as ANSI and every non-ASCII character is double-encoded into mojibake (this corrupted 38 comment lines in the collector's `main.go` during the v1.2.153 version bump before being caught by `git show --stat` and reverted). Single-line source edits go through a proper editor tool; scripted rewrites must be followed by a `git diff --stat` sanity check.
+
+## [0.10.528] - 2026-07-01
+
+### Added
+- **Engineering audit 2026-07-01 (dual-repo, multi-agent consensus): `docs/audit-2026-07-01-consolidated.md`.** Deep adversarial audit of everything shipped since the fully-resolved 2026-06-23 audit (sFlow analytics R1–R6, SSE NOC, Console UI, probe lifecycle, collector rate-limiting/queue work). **64 confirmed findings** (server 52 / collector 12; 10 HIGH, 30 MEDIUM, 24 LOW), every one surviving adversarial refutation-based verification. Highest-risk clusters: paginated GROUP BY aggregations that can silently double-count or destroy rollup/syslog history (H1–H3), missing retention for the new flow tables (H4), the poller advisory work-lock leaking across pooled connections so a single poller skips its own ticks (H9), direct-link connection charts rendering cumulative counters as per-bucket deltas (H10), and collector rate-limiter/queue hardening gaps (H6/H7). Findings are documentation-only in this version — fixes land in follow-up commits per the report's suggested order. A collector-scoped copy ships in the collector repo.
+
+## [0.10.527] - 2026-07-01
+
+### Added
+- **Wired the Tailwind CSS compile into the build (`make build`/`make docker`/`deploy.sh`).** These now run `npm install` + `npm run build` before `go build`, so `cmd/api/static/css/tailwind.css` is regenerated from source. This is safe now that `styles.css` is tokenized (v0.10.526): rebuilding no longer reverts the theming. `deploy.sh` skips the step with a warning if `npm` is unavailable, falling back to the committed `tailwind.css`.
+
+### Changed
+- **Expanded the design-token system into the chart/JS layer (continues the ~5%→ tokenization effort).** Replaced hardcoded hex in the admin JS with `AdminCommon.cssVar('--fwmon-*', fallback)` and `var(--fwmon-*)` so Chart.js axes/legends/tooltips and inline-styled widgets follow the Day/Night theme instead of a fixed dark palette (`admin-bw-chart.js`, `admin-device-detail.js`, `admin-probes.js`, `admin-sites.js`, `admin-irc.js`, `admin-main.js`). Each call keeps its previous hex as a fallback, so a missing `AdminCommon` degrades gracefully. Minor form-focus/toast polish in `admin-shared.css`.
+- **Hid the redundant page-title `<h1>` header on the admin SPA and the standalone Probes/IRC pages.** The left-nav already names the current page, so the duplicate title row was removed (`display:none`) on `admin.html`, `probes.html`, and `irc.html`. *(Purely visual; revert the `display:none`/`justify-end` edits on those three files if the title row is wanted back.)*
+
+_Note: regenerating `tailwind.css` against this settled markup produced no change — the edits only swapped already-present utilities and added inline styles/token vars, so the committed `tailwind.css` stays byte-for-byte reproducible._
+
+## [0.10.526] - 2026-07-01
+
+### Fixed
+- **Made the Tailwind build reproducible so it no longer reverts the v0.10.500 theming fix.** The precompiled `cmd/api/static/css/tailwind.css` had been *hand-tokenized* at v0.10.500 (component classes `.card`/`.btn`/`.sidebar`/`.badge`/`.modal-content`/`.form-group`/… rewritten from hardcoded GitHub-dark hex to `var(--fwmon-*)` so standalone admin pages resolve in light mode), but its Tailwind **input** `styles.css` was never updated — it still emitted hardcoded `#0d1117`/`#30363d`/etc. Any `npm run tailwind` (now wired into `make build`/`make docker`/`deploy.sh`) regenerated `tailwind.css` from that stale input and silently reverted the tokenization, breaking light mode.
+  - Tokenized `styles.css`'s `@layer base` + `@layer components` values to `var(--fwmon-*)` (the same mapping applied by hand at v0.10.500; `#fff` and the `rgba()` tints left intact), and regenerated `tailwind.css`.
+  - Verified: the regenerated output's base+component layer is **byte-identical** to the committed tokenized file (theming preserved exactly, zero hardcoded component-class hex), the build is **deterministic** (two runs produce identical bytes), and it is now reproducible from committed sources. The only additive changes are utility-layer classes the content-scan picks up from markup that evolved since v0.10.500.
+
+## [0.10.525] - 2026-07-01
+
+### Fixed
+- **NOC By Site | By Device toggle now hides the inactive grid.** Browser verification of the 0.10.524 NOC rework caught that switching to *By Device* left the site cards visible above the device cards: the `hidden` attribute on the grid was overridden by `.fwmon-noc-grid { display: grid }` (equal CSS specificity, author rule wins over the UA `[hidden]` rule). Added `.fwmon-noc-grid[hidden] { display: none }`.
+
+## [0.10.524] - 2026-07-01
+
+### Added
+- **NOC reworked into a per-site → per-device operations breakdown, synced with the Connections map.** The NOC tab moves under **Monitoring** (right below Connections) and becomes a live health breakdown instead of a flow-analytics dashboard. The two Monitoring tabs now stay in sync:
+  - **By Site | By Device** toggle. *By Site* shows one card per site (+ an **Unassigned** bucket for devices with no site): status dot, open-alert badges, devices up/total, and live throughput, colour-keyed to a **composite worst severity** — `max(open-alert severity, offline device → warning, offline probe → critical, down connection → warning)`, so a site with a dark device but no alert row no longer shows green. Clicking a site opens an in-page drill-down (device rows + site mini-vitals) that stays live. *By Device* is a flat, severity-sorted device grid.
+  - **Alerts/issues reflect in the animation graph.** Device nodes on the connection map now pulse amber/critical-red from the same open-alert state shown on the NOC page (already-alerting nodes pulse on first open; a cleared/acked/snoozed alert stops pulsing within one status poll). The open-alert predicate matches the Alerts list exactly (excludes resolved / acknowledged / suppressed / snoozed).
+  - **Cross-tab focus.** Selecting a site/device in the NOC focuses & zooms that node on the map (dimming the rest, with a **Clear focus** toolbar button); tapping a node on the map opens that device's NOC detail — both via seamless SPA navigation, no full reload.
+  - **sFlow is now filterable by site.** Added a `site_id` filter to the flow samples/stats endpoints (an uncorrelated `device_id IN (SELECT id FROM devices WHERE site_id = ?)` subquery — no schema change) and a **Site** selector + active chip on the Flows page. NOC drill-downs link straight to the pre-filtered Flows and map views.
+  - The per-site/device breakdown rides the existing NOC Server-Sent-Events hub (one computation serves every viewer — no new per-client poll), and the NOC snapshot endpoint accepts `?site_id=`/`?device_id=` for drill-down detail. The Live Detections feed is retained (collapsible); flow src/dst top-talkers now live on the Flows page.
+  - Fixed a latent routing bug exposed by the new deep-links: `activateTabFromUrl()` omitted `noc`, so a hard-refresh/back onto `/admin/noc` resolved to the Dashboard.
+- Regression tests: per-site rollup + Unassigned/orphan bucketing + composite severity (`GetNOCBreakdown`), the open-alert predicate feeding the map pulse (`GetDeviceAlertSeverities`), the site-scoped snapshot, and the `?site_id=` handler parse.
+
+## [0.10.523] - 2026-07-01
+
+### Fixed
+- **Connection-page interface chart no longer just climbs.** The interface chart in the network-map side panel (and its twin on the connection-detail page) was plotting the **raw cumulative** SNMP octet counter as a line, so it only ever went up. It now delta+rates the counter (clamped across resets) through the shared component, like every other interface chart.
+
+### Changed
+- **Completed the 3-mode sweep across the remaining connection-page bandwidth charts.** The 0.10.522 sweep left the connection-page interface / VPN-tunnel / traffic charts as plain two-line Chart.js graphs; they are now the same 3-mode `FwmonBwChart` (Throughput Mbps / Transfer bytes-per-interval / Combined) used on the public dashboard and device-detail pages, each with its own mode toggle:
+  - Network-map side panel: interface, VPN-tunnel, and connection-traffic charts (`diagram-panels.js`).
+  - Connection-detail page: VPN-tunnel and connection-traffic charts (`admin-connection-detail.js`).
+  - `FwmonBwChart.mount()` (new) renders a normalized series and injects the mode toggle above the chart box, preserving the selected mode across the 30s poll / range changes. Shared `normalizeCumulative` / `normalizeDeltas` helpers moved into the component so cumulative-counter vs. per-bucket-delta series are handled consistently everywhere. `admin-bw-chart.js` is now also loaded by the standalone connection-detail page.
+- **Line graphs are now pointy, not curvy.** Every hand-written admin line chart had bezier smoothing (`tension` 0.3–0.4), which rounds corners and can visually overshoot real sample values. Set `tension: 0` across the admin UI (straight segments between points), matching monitoring-dashboard best practice. The device-detail uPlot charts already rendered straight lines (no spline).
+
+## [0.10.522] - 2026-07-01
+
+### Changed
+- **Admin bandwidth graphs now match the public dashboard's 3-mode style.** Full sweep of every bandwidth/throughput-over-time chart in the admin panel:
+  - **Flows page "Bandwidth Over Time"** — was a single-line uPlot chart; now uses the shared 3-mode `FwmonBwChart` (Throughput Mbps line / Transfer bytes-per-interval bars / Combined) with a mode toggle, exactly like the public dashboard. Flow traffic is a bidirectional aggregate, so it renders as one "Traffic" series — `FwmonBwChart` gained single-series support for this. (`admin-bw-chart.js` is now loaded by the admin SPA.)
+  - **Connection side-panel + connection-detail "flows over time"** — was plotting the raw per-bucket byte total labeled "Total Bytes" (which reads like an ever-climbing line); now renders **throughput in Mbps** (per-bucket SUM ÷ bucket interval) with a Mbps axis/tooltip. `GetConnectionFlowStats` now returns `bucket_seconds` so the UI can compute the rate.
+  - Already conforming, left unchanged: device-detail interface + VPN-tunnel charts (already 3-mode `FwmonBwChart`), device-detail system network throughput and connection tunnel-traffic (already per-interval rates, not cumulative).
+  - No cumulative counters are plotted raw anywhere anymore. Backend behavior otherwise unchanged (one additive JSON field).
+
+## [0.10.521] - 2026-07-01
+
+### Fixed
+- **Probe registration no longer 404s after a probe is renamed.** `RegisterProbe` looked the probe up by the *name* stored in its `probe_registration_<hash>` setting at create time; renaming the probe (allowed by `UpdateProbe`) left that name stale, so a collector re-registering got `404 "Probe not found — it may have been deleted"` even though the probe still existed. It now looks the probe up **directly by its stored (hashed) `registration_key`** — the same column heartbeat auth uses — and only falls back to the legacy name lookup. This self-heals existing diverged installs (no DB surgery needed) and eliminates the rename-divergence class of failure. An unknown key still returns 401.
+- **Probes are now marked offline when their collector stops checking in.** A probe's `status` was stored and never re-derived, so a probe whose collector crashed/restarted-into-a-bad-state/lost-network stayed `"online"` in the UI indefinitely (its devices correctly went offline, but the probe itself didn't). The poller now runs `MarkStaleProbesOffline` each cycle on the same staleness threshold as its devices (3× poll interval, min 5 min), flipping stale `online` probes to `offline` and logging the transition. Mirrors the existing `MarkStaleProbeDevicesOffline` device sweep.
+  - Tests: `MarkStaleProbesOffline` (only stale-online probes flip, idempotent) and register-by-key surviving a stale registration setting.
+
+## [0.10.520] - 2026-07-01
+
+### Docs
+- **Documented the new runtime env knobs in `config.env.example`** so they're discoverable at deploy time: the sFlow detector thresholds (`DETECT_*`, with a note that the admin Settings page overrides them live) and the opt-in threat-intel auto-feed (`THREAT_FEEDS_*`). No behavior change — all have working defaults; this only surfaces them for operators. (GeoIP vars were already documented.)
+
+## [0.10.519] - 2026-07-01
+
+### Added
+- **sFlow-native interface bandwidth on the device-detail page (R5b finish).** Each interface's throughput chart now prefers agent-pushed sFlow counters (`flow_if_counters`, R5b/schema v2) and transparently falls back to the SNMP-polled `interface_stats` when no sFlow data exists — so sFlow deployments get interface bandwidth even where SNMP is unreachable or host-restricted, while SNMP-only deployments are unchanged. A small "bandwidth source: sFlow/SNMP" label shows which feed is active.
+  - Backend: `GetFlowInterfaceChartWindow` mirrors `GetInterfaceChartWindow` over `flow_if_counters`, exposing cumulative octets as `in_bytes`/`out_bytes` in the identical `InterfaceChartBucket` shape — so the frontend's existing delta+rate normalisation renders both sources the same way and they stay visually consistent. New `GET /admin/api/devices/:id/interfaces/:ifIndex/sflow-chart` (same response shape + adaptive bucketing + drag-to-zoom window as the SNMP endpoint).
+  - Frontend: `loadInterfaceChart` fetches the sFlow endpoint first and falls back to the SNMP one; both go through the same `FwmonBwChart` render path.
+  - Test: `GetFlowInterfaceChartWindow` window/interface scoping + cumulative-octet round-trip + empty-window fallback signal.
+
+## [0.10.518] - 2026-07-01
+
+### Fixed
+- **PostgreSQL integration test time-bomb (`TestPostgresIntegration/TimeBucketRoundTrip`).** The test inserted a `system_status` row with a hard-coded `2026-06-02` timestamp, but that table is monthly RANGE-partitioned and `EnsurePartitions` only creates the current + future months — so once the calendar rolled into July the June partition no longer existed and the insert failed with SQLSTATE 23514 ("no partition of relation found for row"), turning the Integration (PostgreSQL) CI lane red on the first run of the new month. The test now derives the row's day from `time.Now()` (always inside a live partition) at a fixed intra-day time, keeping the to_char↔Go bucket-layout assertions deterministic. Server-behavior unchanged; test-only fix.
+
+## [0.10.517] - 2026-06-30
+
+### Removed
+- **Removed the last vestigial `cmd/probe` remnants.** The `cmd/probe/` binary itself was deleted long ago (v0.10.412), but two `internal/shell` static-guard tests (`probectx_audit087_test.go`, `probe_audit159_test.go`) still `os.ReadFile("../../cmd/probe/main.go")` and silently `t.Skip`ped since the file no longer exists — dead weight testing a deleted binary. Both are removed. (The `schema_version` handshake guard and the backoff/jitter test that merely *mention* cmd/probe in comments are kept — they test current code.)
+
+## [0.10.516] - 2026-06-30
+
+### Added
+- **sFlow analytics R6 — real-time NOC dashboard.** A new **NOC** page (`/admin/noc`, in the Data nav section) streams live operations via Server-Sent Events: one in-process broadcaster recomputes a snapshot every 5s over a trailing 5-minute window and fans it out to all connected dashboards (one DB computation serves every viewer). Six zones: throughput vitals (live bps, flows, unique src→dst, threat-flow count, probe up/down, active threat-intel IPs), Top Sources, Top Destinations, By Application, By Direction, Top Countries (hidden without GeoIP), and a live Detections feed (last 15 min, most-severe first).
+  - Backend: `GetNOCSnapshot(window)` lightweight aggregate (bounded top-N over raw flow_samples) + `nocHub` broadcaster + `GET /admin/api/noc/stream` (SSE, cookie-auth so EventSource just works) and `GET /admin/api/noc/snapshot` (one-shot fallback). The SSE handler clears the per-connection write deadline so the stream isn't severed by `SERVER_WRITE_TIMEOUT`, sends keepalive comments, and tears down cleanly on client disconnect.
+  - Frontend: `admin-noc.js` EventSource consumer with auto-reconnect + a live/reconnecting status pill; the stream is closed when navigating away from the page.
+  - Tests: `GetNOCSnapshot` window aggregation (throughput, threat-flow count, top talkers, old-flow exclusion).
+
+  Note: data refreshes each collector batch (~30s), so flow aggregates step per batch while detections/threat counts feel live. Deferred from the R6 plan (separate follow-ups): collector-side SO_REUSEPORT worker pool + per-agent rate limit, and removal of the stale `cmd/probe`.
+
+## [0.10.515] - 2026-06-30
+
+### Added
+- **Admin-UI control for the sFlow detection thresholds.** A new "sFlow Detection Thresholds" card on the Settings page exposes all seven detector knobs (port-scan ports, super-spreader hosts, data-exfil bytes, the three C2-beacon params, and capacity utilisation) as editable fields. Edits are stored in `system_settings` (category `detection`) and the poller reads them **live at the start of each detection cycle**, so a change takes effect within ~5 minutes with no restart. A blank field falls back to the `DETECT_*` env value and then the built-in default (shown as the input placeholder), so DB > env > default. This makes the v0.10.514 env knobs editable from the UI without redeploying.
+  - Backend: the seven `detect_*` keys are added to the settings allowlist with range validation; the poller overlays them onto the env baseline via a pure, unit-tested `applyDetectSettings`.
+
+## [0.10.514] - 2026-06-30
+
+### Added
+- **Configurable sFlow detector thresholds (`DETECT_*` env).** The detection-engine thresholds are now operator-tunable instead of hard-coded: `DETECT_PORT_SCAN_PORTS`, `DETECT_SUPER_SPREADER_HOSTS`, `DETECT_DATA_EXFIL_BYTES`, `DETECT_BEACON_MIN_SAMPLES`, `DETECT_BEACON_MAX_AVG_BYTES`, `DETECT_BEACON_MAX_CV`, `DETECT_CAPACITY_THRESHOLD`. Any unset knob keeps the built-in default.
+- **Threat-intel auto-population from free open-source feeds (opt-in `THREAT_FEEDS_ENABLED`).** A poller job (leader-locked, default every 12h, initial sync ~1 min after start) fetches reputable free bad-IP lists — blocklist.de, CINS Army, Spamhaus DROP, Emerging Threats compromised, and Tor exit nodes — and upserts them into the threat-intel feed with a TTL (`THREAT_FEEDS_TTL_DAYS`, default 14). Indicators that drop off a feed expire and are pruned; permanent manual entries are never touched. Tunable with `THREAT_FEEDS_INTERVAL`, `THREAT_FEEDS_EXTRA_URLS` (custom `name|url|category|severity` records), and `THREAT_FEEDS_DISABLE_BUNDLE`. The ingest matcher picks up new indicators on its normal ~15-min refresh. New `internal/threatfeed` package (bounded download + tolerant parser).
+
+### Changed
+- **`port_scan` default threshold raised 20 → 100 distinct destination ports** to stop false positives (20 ports in a 15-minute window is easily reached by a busy legitimate host). Override with `DETECT_PORT_SCAN_PORTS`.
+- **`port_scan` now escalates to `critical` and is labelled "KNOWN-BAD source" when the scanning IP is on the threat-intel feed** (the flow's `threat_flag`), so a real attacker scan stands out from a tuning false-positive.
+
+### Fixed
+- **Latent v14 bug: the `threat_intel` CIDR column was named `c_id_r` by GORM** while every `ON CONFLICT` clause referenced `cidr` — so a duplicate `(cidr, source)` upsert errored (manual re-adds and any feed re-population). The column is now pinned to `cidr` (migration v17 renames it on Postgres; the unique index follows).
+
+## [0.10.513] - 2026-06-29
+
+### Added
+- **sFlow analytics R5b — interface counter samples (schema_version 2).** The server now ingests sFlow `counters_sample` interface counters (the agent-pushed equivalent of SNMP ifSpeed/ifInOctets/ifOutOctets), gated behind a relay schema-version bump.
+  - **Schema v2**: `SchemaVersionMax` 1→2 (Min stays 1). The new `POST /api/probes/:id/flow-counters` endpoint is only used by collectors that negotiated v2, so a v1 collector ↔ v2 server and v2 collector ↔ v1 server both keep working unchanged. Requires Collector v1.2.145+ to send the data.
+  - **`flow_if_counters` table** (migration v16, not partitioned): per-interface ifSpeed + cumulative in/out octets, errors, and discards. Retention-pruned alongside `flow_samples` (`RETENTION_FLOW_DAYS`).
+  - **Capacity detector** now falls back to the sFlow-reported ifSpeed when SNMP `interface_stats` has no speed for the interface (e.g. when SNMP is host-restricted) — so utilisation alerts work even where SNMP can't reach the device.
+  - Tests: counter round-trip + latest-lookup; capacity detector firing via sFlow ifSpeed fallback; schema-handshake assertions updated to v2.
+
 ## [0.10.512] - 2026-06-29
 
 ### Added

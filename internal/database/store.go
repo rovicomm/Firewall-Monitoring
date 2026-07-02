@@ -170,6 +170,7 @@ type TelemetryReadStore interface {
 // ChartStore covers the adaptive-bucket chart windows and dashboard series.
 type ChartStore interface {
 	GetInterfaceChartWindow(deviceID uint, ifIndex int, from, to time.Time) ([]InterfaceChartBucket, error)
+	GetFlowInterfaceChartWindow(deviceID uint, ifIndex int, from, to time.Time) ([]InterfaceChartBucket, error)
 	GetVPNChartWindow(deviceID uint, tunnelName string, from, to time.Time) ([]VPNChartBucket, error)
 	GetDashboardTimeSeries(hours int) (*DashboardTimeSeries, error)
 }
@@ -182,6 +183,9 @@ type EventStatsStore interface {
 	GetFlowStats(hours int, filter FlowStatsFilter) (*FlowStatsResult, error)
 	GetRecentDetections(since time.Time, limit int, unackedOnly bool) ([]models.FlowDetection, error)
 	AckFlowDetection(id uint) error
+	GetNOCSnapshot(window time.Duration) (*NOCSnapshot, error)
+	GetNOCSnapshotFiltered(window time.Duration, filter NOCFilter) (*NOCSnapshot, error)
+	GetDeviceAlertSeverities() (map[uint]string, error)
 	GetActiveThreatIntel() ([]models.ThreatIntel, error)
 	ListThreatIntel(limit int) ([]models.ThreatIntel, error)
 	CountActiveThreatIntel() (int64, error)
@@ -192,6 +196,11 @@ type EventStatsStore interface {
 // IngestStore covers the probe-ingestion write path and batch idempotency.
 type IngestStore interface {
 	SaveFlowSamples(samples []models.FlowSample) error
+	// SaveAgentDrops persists one per-window sFlow sample-pool drops delta
+	// (M2 of the 2026-07-01 audit: previously this had no production caller,
+	// so the sampling_backoff detector read a table nothing wrote).
+	SaveAgentDrops(agentAddress string, samplingRate uint32, windowStart time.Time, dropsCount uint64) error
+	SaveFlowInterfaceCounters(counters []models.FlowInterfaceCounter) error
 	SaveHAStatuses(statuses []models.HAStatus) error
 	SaveInterfaceAddresses(addrs []models.InterfaceAddress) error
 	SaveInterfaceStats(stats []models.InterfaceStats) error
